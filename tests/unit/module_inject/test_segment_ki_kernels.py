@@ -1073,6 +1073,126 @@ class TestLmHeadSplitsOverTheTensorParallelGroup(DistributedTest):
         assert model.lm_head._ki_tp_group is group
 
 
+def _qwen35_gdn_block():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    cfg = Qwen3_5TextConfig(hidden_size=64,
+                            linear_num_key_heads=2,
+                            linear_num_value_heads=4,
+                            linear_key_head_dim=8,
+                            linear_value_head_dim=8,
+                            linear_conv_kernel_dim=4,
+                            layer_types=["linear_attention"],
+                            num_hidden_layers=1)
+    torch.manual_seed(0)
+    return Qwen3_5GatedDeltaNet(cfg, layer_idx=0).to(DEV)
+
+
+def test_gdn_injection_accepts_inference_mode_parameters():
+    """The gradient hooks must not reject a model that was built for inference only."""
+    pytest.importorskip("transformers.models.qwen3_5")
+    from deepspeed.module_inject.segment_ki import apply_segment_ki
+
+    with torch.inference_mode():
+        native, injected = _qwen35_gdn_block(), _qwen35_gdn_block()
+    assert apply_segment_ki(injected)["fused_gdn"]["segments_replaced"] == 1
+    hidden = torch.randn(2, 5, 64, generator=torch.Generator().manual_seed(1)).to(DEV)
+    with torch.no_grad():
+        torch.testing.assert_close(injected(hidden), native(hidden), rtol=1e-3, atol=1e-4)
+
+
+class TestTensorParallelGdnTrainsAfterRollout(DistributedTest):
+    """Training the injected GDN block under tensor parallelism matches the uninjected block."""
+    world_size = 2
+
+    @pytest.mark.parametrize("checkpointed", [False, True])
+    def test_rollout_and_two_optimizer_steps_match_uninjected_block(self, checkpointed):
+        pytest.importorskip("transformers.models.qwen3_5")
+        from deepspeed.module_inject.layers import LinearAllreduce, set_autotp_mode
+        from deepspeed.module_inject.segment_ki import apply_segment_ki, segki_refresh
+
+        set_autotp_mode(training=True)
+        group = dist.new_group(ranks=[0, 1])
+        native, injected = _qwen35_gdn_block(), _qwen35_gdn_block()
+        # The sharding AutoTP applies to this block: out_proj is its only collective.
+        injected.out_proj = LinearAllreduce(injected.out_proj, mp_group=group)
+        assert apply_segment_ki(injected)["fused_gdn"]["segments_replaced"] == 1
+        hidden = torch.randn(2, 5, 64, generator=torch.Generator().manual_seed(1)).to(DEV)
+        optimizers = [torch.optim.SGD(block.parameters(), lr=0.1) for block in (native, injected)]
+
+        def check(actual, reference, name):
+            assert actual is not None, f"no gradient reached {name}"
+            torch.testing.assert_close(actual, reference, rtol=1e-3, atol=1e-4, msg=f"{name} differs")
+
+        def rollout():
+            segki_refresh(injected)  # as HybridEngineRollout.refresh_weights() does
+            with torch.no_grad():
+                check(injected(hidden), native(hidden), "rollout output")
+
+        def run(block, x):
+            return torch.utils.checkpoint.checkpoint(block, x, use_reentrant=True) if checkpointed else block(x)
+
+        for step in range(2):
+            # A checkpointed forward runs without gradients, so its second step gets no refresh to hide behind.
+            if step == 0 or not checkpointed:
+                rollout()
+            for optimizer in optimizers:
+                optimizer.zero_grad()
+            native_in, injected_in = hidden.clone().requires_grad_(), hidden.clone().requires_grad_()
+            held = injected.__dict__.get("_ki_tp_cat_w")
+            expected, output = run(native, native_in), run(injected, injected_in)
+            expected.square().mean().backward()
+            output.square().mean().backward()
+            if held is not None:
+                assert injected.__dict__.get("_ki_tp_cat_w") is held, "a captured decode graph reads this copy"
+            with torch.no_grad():
+                injected(hidden)  # an evaluation before the step must not leave copies of these weights behind
+
+            check(output, expected, "training output")
+            check(injected_in.grad, native_in.grad, "hidden_states")
+            references = dict(native.named_parameters())
+            for name, param in injected.named_parameters():
+                reference = references[name].grad
+                if name == "out_proj.weight":  # this rank's columns
+                    reference = reference.chunk(2, dim=-1)[dist.get_rank()]
+                check(param.grad, reference, name)
+            for optimizer in optimizers:
+                optimizer.step()
+        rollout()
+
+    @pytest.mark.skipif(not GPU_AVAILABLE, reason="non-CPU device required")
+    @pytest.mark.parametrize("tensor_parallel", [False, True])
+    def test_gradient_drops_the_bf16_decay_constants(self, tensor_parallel):
+        """A checkpointed forward runs without gradients, which reads fp32 copies of A_log and dt_bias."""
+        pytest.importorskip("transformers.models.qwen3_5")
+        from deepspeed.module_inject.layers import LinearAllreduce, set_autotp_mode
+        from deepspeed.module_inject.segment_ki import apply_segment_ki
+
+        set_autotp_mode(training=True)
+        group = dist.new_group(ranks=[0, 1])
+
+        def build():
+            block = _qwen35_gdn_block().to(torch.bfloat16)
+            if tensor_parallel:
+                block.out_proj = LinearAllreduce(block.out_proj, mp_group=group)
+            assert apply_segment_ki(block)["fused_gdn"]["segments_replaced"] == 1
+            return block
+
+        block = build()
+        hidden = torch.randn(2, 5, 64, generator=torch.Generator().manual_seed(1)).to(DEV, torch.bfloat16)
+        with torch.no_grad():
+            block(hidden)  # makes the copies
+        block(hidden).float().square().mean().backward()
+        with torch.no_grad():
+            block(hidden)  # an evaluation before the step
+            block.A_log.sub_(2.0)  # what an optimizer step does, large enough to show
+            block.dt_bias.sub_(2.0)
+            fresh = build()
+            fresh.load_state_dict(block.state_dict())
+            torch.testing.assert_close(block(hidden), fresh(hidden))
+
+
 # ---------------------------------------------------------------------------
 # 3. Rollout -> train -> rollout integration (GPU + real model)
 # ---------------------------------------------------------------------------

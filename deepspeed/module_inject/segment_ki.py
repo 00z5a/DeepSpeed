@@ -364,11 +364,19 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
         k_w = qkv_w[self.key_dim + r * nq:self.key_dim + (r + 1) * nq]
         v_w = qkv_w[2 * self.key_dim + r * nv:2 * self.key_dim + (r + 1) * nv]
         x2 = hidden_states.reshape(-1, hidden_states.shape[-1])
+        # Backward reaches this input through this rank's heads only; the
+        # layers upstream are replicated and need the sum over all ranks.
+        from deepspeed.module_inject.layers import ColumnParallel
+        x2 = ColumnParallel.apply(self.out_proj.mp_group, x2)
         # Cache the per-rank concatenated weights (static during rollout):
         # one wide GEMM per group lets the backend's cuBLAS tile better
         # than six skinny row-slice GEMMs. Still routed through
         # grouped_linear — the backend owns the kernel choice.
-        cw = getattr(self, "_ki_tp_cat_w", None)
+        # The cache is a copy: a training forward has to read the Parameters
+        # themselves, and so does every forward between a gradient and the next
+        # segki_refresh().
+        cache_weights = not torch.is_grad_enabled() and "_ki_copies_stale" not in self.__dict__
+        cw = getattr(self, "_ki_tp_cat_w", None) if cache_weights else None
         if cw is None or cw[0] is not self.in_proj_qkv.weight:
             # z/b/a stay replicated as well; slice this rank's head range out
             # of the full [v-head | per-head scalar | per-head scalar] blocks
@@ -379,7 +387,8 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
             a_w = self.in_proj_a.weight[r * num_v_heads:(r + 1) * num_v_heads]
             zba_w = torch.cat([z_w, b_w, a_w])
             cw = (self.in_proj_qkv.weight, torch.cat([q_w, k_w, v_w]), zba_w)
-            self._ki_tp_cat_w = cw
+            if cache_weights:
+                self._ki_tp_cat_w = cw
         fused = GDNInputProj.apply6(x2, cw[1], cw[1], cw[1], cw[2], cw[2], cw[2],
                                     gdn_kernel_op).view(batch_size, seq_len, -1)
     elif batch_size == 1 and seq_len == 1:
@@ -434,12 +443,14 @@ def _fused_gdn_forward(self, hidden_states, *args, **kwargs):
         # A_log/dt_bias are static across the rollout — cache the fp32
         # rank slice once instead of re-casting every decode step
         hv = self.num_v_heads
-        cached = getattr(self, "_ki_gates_cache", None)
+        keep = "_ki_copies_stale" not in self.__dict__
+        cached = getattr(self, "_ki_gates_cache", None) if keep else None
         if cached is None or cached[0] is not self.A_log:
             sl = (lambda t: t.detach().reshape(-1)[r * num_v_heads:(r + 1) * num_v_heads]) if hv > num_v_heads \
                 else (lambda t: t.detach())
             cached = (self.A_log, sl(self.A_log).float().contiguous(), sl(self.dt_bias).float().contiguous())
-            self._ki_gates_cache = cached
+            if keep:
+                self._ki_gates_cache = cached
         a_log_f, dt_f = cached[1], cached[2]
         # gdn_gates accepts row-strided a/b, so the fused-output slices go in
         # without contiguous copies. Routed through the torch.library op so
@@ -599,8 +610,44 @@ def _fla_recurrent_inplace(query, key, value, **kw):
 
 
 def _refresh_gdn(module: torch.nn.Module) -> None:
-    for name in ("_ki_tp_cat_w", "_ki_conv_w_local", "_ki_gates_cache"):
+    for name in ("_ki_tp_cat_w", "_ki_conv_w_local", "_ki_gates_cache", "_ki_copies_stale"):
         module.__dict__.pop(name, None)
+
+
+def _hook_gdn_params(parent) -> None:
+    """Gradient hooks for the parameters of a fused GDN block.
+
+    A gradient means that an optimizer step follows, so stop using the weight
+    copies: a checkpointed forward runs without gradients and would reuse them
+    after the step.  They are not freed here, because a captured decode graph
+    reads them by address.  Under tensor parallelism in_proj, conv1d and the scan
+    parameters also stay replicated, but each rank computes only its own heads
+    and so holds only part of their gradient: sum it over the ranks."""
+    import deepspeed.comm as dist
+    tp_size = _tp_rank_and_size(parent.out_proj)[1]
+    group = parent.out_proj.mp_group if tp_size > 1 else None
+
+    def retire_weight_copies(grad):
+        parent._ki_copies_stale = True
+
+    def sum_over_ranks(grad):
+        grad = grad.contiguous()
+        dist.all_reduce(grad, group=group)
+        return grad
+
+    for name, param in parent.named_parameters():
+        # An inference tensor cannot require grad, so no gradient will ever reach it.
+        if name.startswith("out_proj.") or not param.is_floating_point() or param.is_inference():
+            continue
+        # A hook can only be added to a tensor that requires grad, and it must survive a later unfreeze.
+        requires_grad = param.requires_grad
+        param.requires_grad_(True)
+        param.register_hook(retire_weight_copies)
+        # AutoTP sets the same marker for specs with grad_allreduce: never sum twice.
+        if tp_size > 1 and not getattr(param, "_ds_grad_allreduce_registered", False):
+            param.register_hook(sum_over_ranks)
+            param._ds_grad_allreduce_registered = True
+        param.requires_grad_(requires_grad)
 
 
 def _install_gdn_segment(seg: GDNSegment) -> bool:
@@ -628,7 +675,9 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
         nq = parent.key_dim // tp_sz
         nv = parent.value_dim // tp_sz
         w = parent.conv1d.weight.squeeze(1)
-        cached = getattr(parent, "_ki_conv_w_local", None)
+        # As with _ki_tp_cat_w, a copy is used only while the Parameters cannot have changed.
+        cache_weights = not torch.is_grad_enabled() and "_ki_copies_stale" not in parent.__dict__
+        cached = getattr(parent, "_ki_conv_w_local", None) if cache_weights else None
         if cached is not None and cached[2] == (rk, tp_sz):
             return cached[0], cached[1]
         key_dim = parent.key_dim
@@ -643,7 +692,8 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
                 b[rk * nq:(rk + 1) * nq], b[key_dim + rk * nq:key_dim + (rk + 1) * nq],
                 b[2 * key_dim + rk * nv:2 * key_dim + (rk + 1) * nv]
             ])
-        parent._ki_conv_w_local = (wl.contiguous(), bl, (rk, tp_sz))
+        if cache_weights:
+            parent._ki_conv_w_local = (wl.contiguous(), bl, (rk, tp_sz))
         return wl.contiguous(), bl
 
     def conv_update_with_weights(mixed_qkv, conv_state):
@@ -762,6 +812,7 @@ def _install_gdn_segment(seg: GDNSegment) -> bool:
     parent._ki_gdn_conv_update = conv_update_with_weights
     parent._ki_gdn_conv_fn = conv_fn_with_weights
     parent._ki_gdn_scan = scan
+    _hook_gdn_params(parent)
     fwd = _fused_gdn_forward.__get__(parent, type(parent))
 
     # Keep the native forward so `_detect_child_cache_kwarg` can still read its
