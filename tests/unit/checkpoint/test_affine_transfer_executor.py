@@ -7,6 +7,7 @@
 import gc
 import math
 import os
+import random
 import time
 from dataclasses import replace
 from unittest import mock
@@ -20,8 +21,9 @@ from deepspeed.checkpoint.affine import (ParamAffineMap, contiguous_split_map, n
 from deepspeed.checkpoint.affine_transfer import PlanBudget, plan_transfer
 from deepspeed.checkpoint.affine_transfer_executor import (AffineTransferExecutionError, StagingBudget,
                                                            TransferEndpoints, TransferRequest, TransferWindow,
-                                                           _is_packed, _registered_locations, execute_transfer,
-                                                           execute_transfers, prepare_transfers, schedule_transfers)
+                                                           _buffers_alias, _is_packed, _registered_locations,
+                                                           execute_transfer, execute_transfers, prepare_transfers,
+                                                           schedule_transfers)
 from deepspeed.checkpoint.affine_transfer_copy import fused_copies, sequential_copies
 from deepspeed.checkpoint.zero_affine import zero_storage_affine_map
 from unit.common import DistributedTest
@@ -1463,3 +1465,53 @@ def test_fused_copies_match_copy_for_every_region_shape(dtype):
     get_accelerator().synchronize()
     for (destination, _), want in zip(pairs, expected):
         assert torch.equal(destination, want)
+
+
+def _alias_request(sources, targets):
+    return TransferRequest('parameter', None, dict(enumerate(sources)), dict(enumerate(targets)))
+
+
+@pytest.mark.parametrize(
+    'sources, targets, aliased',
+    [
+        ([(0, 4)], [(4, 8)], False),  # adjacent
+        ([(4, 8)], [(0, 4)], False),  # adjacent, target first
+        ([(0, 5)], [(4, 8)], True),  # one element shared
+        ([(0, 8)], [(2, 4)], True),  # target inside a source
+        ([(2, 4)], [(0, 8)], True),  # source inside a target
+        ([(0, 4)], [(0, 4)], True),  # the same elements
+        ([(0, 8), (2, 6)], [(8, 9)], False),  # sources may share memory
+        ([(0, 10), (2, 3)], [(5, 6)], True),  # a long source that outlasts a later, shorter one
+        ([(0, 1)], [(2, 6), (4, 8)], True),  # two targets
+        ([(0, 1)], [(2, 4), (4, 6)], False),  # adjacent targets
+        ([(0, 8)], [(4, 4)], False),  # empty target
+        ([(4, 4)], [(0, 8)], False),  # empty source
+    ])
+def test_buffers_alias(sources, targets, aliased):
+    storage = torch.zeros(16)
+    request = _alias_request([storage[low:high] for low, high in sources],
+                             [storage[low:high] for low, high in targets])
+    assert _buffers_alias([request]) is aliased
+
+
+def test_buffers_alias_matches_element_sets():
+    """Random batches of views on one storage against the definition spelled out element by element."""
+    generator = random.Random(0)
+    storage = torch.zeros(128)
+    outcomes = set()
+
+    def view():
+        start = generator.randrange(120)
+        return storage[start:start + generator.choice((0, 1, 2, 8))]
+
+    def elements(buffer):
+        return set(range(buffer.storage_offset(), buffer.storage_offset() + buffer.numel()))
+
+    for _ in range(2000):
+        requests = [_alias_request([view()], [view()]) for _ in range(generator.randrange(1, 6))]
+        sources = [elements(request.source_buffers[0]) for request in requests]
+        targets = [elements(request.target_buffers[0]) for request in requests]
+        aliased = any(target & other for index, target in enumerate(targets) for other in sources + targets[:index])
+        assert _buffers_alias(requests) is aliased
+        outcomes.add(aliased)
+    assert outcomes == {False, True}

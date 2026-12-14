@@ -361,18 +361,18 @@ def _buffers_alias(requests: Sequence[TransferRequest]) -> bool:
 
     Usually none does, and then no region can alias. Otherwise ``_validate_aliases`` decides from the
     regions this process actually reads and writes."""
-    sources = [
-        _data_range(buffer) for request in requests for buffer in request.source_buffers.values() if buffer.numel()
-    ]
-    targets = [
-        _data_range(buffer) for request in requests for buffer in request.target_buffers.values() if buffer.numel()
-    ]
-    for low, high in targets:
-        if any(low < source_high and source_low < high for source_low, source_high in sources):
+    ranges = sorted((*_data_range(buffer), is_target) for request in requests
+                    for is_target, buffers in ((False, request.source_buffers), (True, request.target_buffers))
+                    for buffer in buffers.values() if buffer.numel())
+    source_end = target_end = 0
+    for low, high, is_target in ranges:
+        # Sorted by start, so a range overlaps an earlier one exactly when it starts before that one ends.
+        if low < target_end or (is_target and low < source_end):
             return True
-    for index, (low, high) in enumerate(targets):
-        if any(low < other_high and other_low < high for other_low, other_high in targets[:index]):
-            return True
+        if is_target:
+            target_end = high
+        else:
+            source_end = max(source_end, high)
     return False
 
 
