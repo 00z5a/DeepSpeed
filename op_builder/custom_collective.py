@@ -9,7 +9,7 @@ from .builder import CUDAOpBuilder
 
 
 class CustomCollectiveBuilder(CUDAOpBuilder):
-    """One-shot P2P all-reduce for latency-bound TP=2 inference decode."""
+    """One-shot P2P all-reduce for latency-bound tensor-parallel inference decode."""
 
     BUILD_VAR = "DS_BUILD_CUSTOM_COLLECTIVE"
     NAME = "custom_collective"
@@ -42,8 +42,8 @@ class CUDACustomCollective:
 
     - ``create_buffers``-backed ``initialize(group) -> bool``:
       allocate the shared buffers, return a small opaque handle the caller
-      exchanges out-of-band (here: dist.all_gather_object), map the peer's
-      handle, then probe the link. Pure plumbing lives here; it must be
+      exchanges out-of-band (here: dist.all_gather_object), map every
+      peer's handle, then probe the links. Pure plumbing lives here; it must be
       idempotent-safe to call once and must never engage the fast path on
       a topology it cannot serve (return False, the caller falls back to
       the standard comm library).
@@ -69,7 +69,7 @@ class CUDACustomCollective:
         self._ext = ext
 
     def initialize(self, group) -> bool:
-        """Allocate IPC buffers and exchange handles with the peer.
+        """Allocate IPC buffers and exchange handles with every peer of the group.
 
         Must run before graph capture (buffer addresses are static from
         here on). Returns False when the topology cannot use the fast path,
@@ -84,33 +84,37 @@ class CUDACustomCollective:
 
         world = dist.get_world_size(group=group)
         rank = dist.get_rank(group=group)
-        if world != 2:
-            return False  # v1 targets the TP=2 pair; bigger worlds fall back to NCCL
-        # Local device ids of a TP pair are not always {0, 1} (e.g. {2, 3} in
-        # TP2 x DP4) and the peer may sit on another host, so ask the peer
+        if not 2 <= world <= 8:
+            return False  # the kernel maps at most 8 ranks; larger groups stay on NCCL
+        # Local device ids of a TP group are not always 0..world-1 (e.g. {2, 3}
+        # in TP2 x DP4) and peers may sit on other hosts, so ask every rank
         # where it lives instead of assuming.
         dev = get_accelerator().current_device()
         host = socket.gethostname()
-        where = [None, None]
+        where = [None] * world
         dist.all_gather_object(where, (host, dev), group=group)
-        peer_host, peer_dev = where[1 - rank]
-        local_ok = (peer_host == host and peer_dev != dev
-                    and torch.cuda.can_device_access_peer(dev, peer_dev))  #ignore-cuda
+        devs = [peer_dev for _, peer_dev in where]
+        # Another host's ordinals mean nothing here, so only query peer access
+        # once every rank is known to share this host.
+        local_ok = all(peer_host == host for peer_host, _ in where) and len(set(devs)) == world
+        for peer_dev in devs:
+            if local_ok and peer_dev != dev:
+                local_ok = torch.cuda.can_device_access_peer(dev, peer_dev)  #ignore-cuda
         # Agree before any IPC step: a rank that cannot proceed must never
-        # leave its peer blocked inside the exchange below.
+        # leave its peers blocked inside the exchange below.
         if not _agree(local_ok, group):
             return False
 
         # Pure CUDA IPC: the extension cudaMallocs its buffers and mints the
         # handle; only the 64 raw bytes cross the wire.
         handle = self._ext.create_buffers()
-        gathered = [None, None]
+        gathered = [None] * world
         dist.all_gather_object(gathered, handle, group=group)
-        # peer_dev assumes both ranks enumerate GPUs identically (same
+        # devs assumes all ranks enumerate GPUs identically (same
         # CUDA_VISIBLE_DEVICES job); a mismatched ordinal fails the CE probe
         # below and falls back rather than engaging the fast path.
         try:
-            self._ext.connect(gathered[1 - rank], peer_dev)
+            self._ext.connect(gathered, devs, rank)
             connected = True
         except RuntimeError:
             connected = False
@@ -134,8 +138,8 @@ class CUDACustomCollective:
         get_accelerator().synchronize()
         ok = self._ext.handshake() and ok  # second pass exercises the other parity
         # A unidirectional P2P fault fails the probe on one rank only; enabling
-        # the fast path there while the peer falls back to NCCL would spin on
-        # flags that never arrive. Force both ranks to the same verdict.
+        # the fast path there while a peer falls back to NCCL would spin on
+        # flags that never arrive. Force all ranks to the same verdict.
         ok = _agree(ok, group)
         if not ok:
             import os

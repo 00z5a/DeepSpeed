@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # DeepSpeed Team
-"""Latency-optimized inference all-reduce for P2P-capable accelerator pairs.
+"""Latency-optimized inference all-reduce for P2P-capable accelerator groups.
 
 Fills the deepspeed.comm.inference_all_reduce hook (the same slot the CPU
 backend fills with shm+AVX): the comm layer asks ``custom_collective_ready()``
@@ -38,7 +38,7 @@ def _group_ranks(group):
 
 
 def _agree(flag: bool, group) -> bool:
-    """Collective AND: both ranks must pass or both fall back.
+    """Collective AND: every rank must pass or all of them fall back.
 
     The verdict tensor must live on the accelerator: an NCCL-only group has
     no CPU backend, so a CPU-tensor all_reduce raises and the error path
@@ -50,8 +50,8 @@ def _agree(flag: bool, group) -> bool:
 
 
 def custom_collective_ready(world_size: int = 2, op: str = "all_reduce", group=None) -> bool:
-    # The IPC buffers are mapped to one peer; a different 2-rank group must
-    # not reuse them and silently reduce against the stale mapping.
+    # The IPC buffers are mapped to fixed peers; a different group of the same
+    # size must not reuse them and silently reduce against stale mappings.
     return (_state["inited"] and op in SUPPORTED_OPS and _state["op"].ready(world_size)
             and _state["ranks"] == _group_ranks(group))
 
@@ -80,7 +80,7 @@ def initialize(group=None):
     if not tdist.is_initialized():
         return
     # Cheap eligibility first: never JIT for topologies the fast path cannot serve
-    if tdist.get_world_size(group=group) != 2:
+    if not 2 <= tdist.get_world_size(group=group) <= 8:
         return
     try:
         backend = _build()

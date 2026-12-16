@@ -4,7 +4,7 @@
 
 The routing contract: inference_all_reduce must never engage the custom
 P2P kernel unless initialize() succeeded on this topology. Everything
-else — CPU tensors, non-P2P fabrics, world != 2, oversized messages —
+else — CPU tensors, non-P2P fabrics, groups outside 2..8, oversized messages —
 falls back unchanged to the regular collectives.
 """
 
@@ -97,13 +97,15 @@ class TestSubgroupReduceStaysGroupScoped(DistributedTest):
 class TestCustomARTwoDeviceParity(DistributedTest):
     """End-to-end parity over the production inference_all_reduce entry.
 
-    Drives a real two-rank process group through the same dispatch the
-    inference engine uses. On a P2P-capable pair this exercises the IPC
+    Drives a real process group through the same dispatch the inference
+    engine uses. On P2P-capable devices this exercises the IPC
     exchange, handshake, and reduction kernel at every supported dtype and
     payload boundary; elsewhere initialize() must detect the fabric cannot
     serve the fast path and the hook must still produce correct results
     via the fallback. A plain collective after the initialize attempt
     guards against poisoning the standard backend on failed setups.
+    Every rank must end up with the same bits, since TP ranks sample from
+    replicated logits, and a captured graph must replay with fresh inputs.
     """
     world_size = 2
 
@@ -111,19 +113,20 @@ class TestCustomARTwoDeviceParity(DistributedTest):
         if get_accelerator().device_name() == "cpu":
             pytest.skip("custom AR is an accelerator-only fast path")
         device = torch.device(get_accelerator().device_name(), get_accelerator().current_device())
+        world_size = dist.get_world_size()
 
-        # Reference sanity before touching the custom path: proves the pair
+        # Reference sanity before touching the custom path: proves the group
         # can run collectives at all, so a later failure is attributable.
         probe = torch.ones(1, device=device)
         dist.all_reduce(probe)
-        assert probe.item() == 2
+        assert probe.item() == world_size
 
         # Route through the production hook so the test validates dispatch
         # decisions, not just the kernel in isolation.
         payload = torch.ones(1024, device=device)
         dist.inference_all_reduce(payload, op=dist.ReduceOp.SUM)
 
-        ready = custom_collective.custom_collective_ready(2)
+        ready = custom_collective.custom_collective_ready(world_size)
         max_bytes = custom_collective.custom_collective_max_bytes() if ready else 0
         # Either the fast path engaged, or initialize() explicitly declined
         # this topology; anything else means setup crashed and the rest of
@@ -135,7 +138,7 @@ class TestCustomARTwoDeviceParity(DistributedTest):
         # leave the standard backend fully functional.
         probe = torch.ones(1, device=device)
         dist.all_reduce(probe)
-        assert probe.item() == 2
+        assert probe.item() == world_size
 
         element_sizes = {torch.float16: 2, torch.bfloat16: 2, torch.float32: 4}
         for dtype, elem_bytes in element_sizes.items():
@@ -151,8 +154,37 @@ class TestCustomARTwoDeviceParity(DistributedTest):
                 # wrong-peer or double-counted reduction (x + x == 2x either way)
                 torch.manual_seed(1000 + 7919 * dist.get_rank() + count)
                 tensor = torch.randn(count, dtype=dtype, device=device)
-                reference = tensor.clone()
+                # fp32 reference: a ring over more than two ranks rounds at every hop
+                reference = tensor.to(torch.float32, copy=True)
                 dist.all_reduce(reference)
                 dist.inference_all_reduce(tensor, op=dist.ReduceOp.SUM)
-                assert torch.allclose(tensor.float(), reference.float(), rtol=2e-2, atol=2e-2), \
-                    f"mismatch at dtype={dtype} count={count} ready={ready}"
+                self._check_reduced(tensor, reference, f"dtype={dtype} count={count} ready={ready}")
+
+        if not ready:
+            return
+        # Capture once, replay with new inputs: the device-side sequence number
+        # has to advance on every replay rather than stay at its capture value.
+        static = torch.zeros(1024, dtype=torch.bfloat16, device=device)
+        graph = get_accelerator().create_graph()
+        with get_accelerator().capture_to_graph(graph):
+            dist.inference_all_reduce(static, op=dist.ReduceOp.SUM)
+        for step in range(4):
+            torch.manual_seed(2000 + 7919 * dist.get_rank() + step)
+            fresh = torch.randn(1024, dtype=torch.bfloat16, device=device)
+            reference = fresh.float()
+            dist.all_reduce(reference)
+            static.copy_(fresh)
+            get_accelerator().replay_graph(graph)
+            self._check_reduced(static, reference, f"graph replay {step}")
+
+    def _check_reduced(self, tensor, reference, what):
+        assert torch.allclose(tensor.float(), reference, rtol=2e-2, atol=2e-2), f"mismatch at {what}"
+        from_rank0 = tensor.clone()
+        dist.broadcast(from_rank0, 0)
+        assert torch.equal(from_rank0.view(torch.uint8), tensor.view(torch.uint8)), \
+            f"rank {dist.get_rank()} differs from rank 0 at {what}"
+
+
+class TestCustomARFourDeviceParity(TestCustomARTwoDeviceParity):
+    """The same checks on four ranks, where every rank maps three peers."""
+    world_size = 4
