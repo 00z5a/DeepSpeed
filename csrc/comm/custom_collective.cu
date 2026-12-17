@@ -22,6 +22,9 @@
 #include <pybind11/pytypes.h>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
+#include <algorithm>
+#include <string>
+#include <vector>
 
 #define CAR_MAX_BYTES (4 * 1024 * 1024)
 #define CAR_MAX_WORLD 8
